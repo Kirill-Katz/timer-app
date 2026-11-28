@@ -97,6 +97,7 @@
 }
 
 .calendar-board {
+  --calendar-day-width: 96px;
   min-width: 0;
   overflow-x: auto;
   overflow-y: auto;
@@ -145,14 +146,15 @@
 }
 
 .calendar-board__days {
+  box-sizing: border-box;
   display: flex;
   align-items: flex-start;
   width: max-content;
 }
 
 .calendar-day {
-  width: 96px;
-  flex: 0 0 96px;
+  width: var(--calendar-day-width);
+  flex: 0 0 var(--calendar-day-width);
   border-right: 1px solid rgba(70, 81, 94, 0.8);
 }
 
@@ -273,8 +275,7 @@
     font-size: 0.62rem;
   }
 
-  .calendar-day {
-    width: 84px;
-    flex-basis: 84px;
+  .calendar-board {
+    --calendar-day-width: 84px;
   }
 }

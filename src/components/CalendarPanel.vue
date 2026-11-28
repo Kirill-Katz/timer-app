@@ -2,13 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from 'vue';
 import type { TimeTrackerAppContext } from '../composables/useTimeTrackerApp';
 import type { TimeLog } from '../types';
+import { calendarDayDistance, calendarTimelineBounds, visibleCalendarRange } from '../services/calendar-timeline';
 
 const DEFAULT_DAY_WIDTH_PX = 96;
 const HOURS_PER_DAY = 24;
-const CHUNK_DAYS = 7;
-const MIN_RENDERED_DAYS = 28;
-const EDGE_BUFFER_DAYS = 2;
-const INITIAL_PAST_DAYS = 7;
 const DEFAULT_HOUR_HEIGHT_PX = 46;
 const MIN_HOUR_HEIGHT_PX = 24;
 const MAX_VERTICAL_ZOOM = 5;
@@ -54,15 +51,16 @@ const props = defineProps<{
 
 const panelRef = ref<HTMLElement | null>(null);
 const viewportRef = ref<HTMLElement | null>(null);
-const daysRef = ref<HTMLElement | null>(null);
-const rangeStart = ref<Date>(new Date());
-const rangeEnd = ref<Date>(new Date());
+const timelineStart = ref<Date>(new Date());
+const timelineEnd = ref<Date>(new Date());
+const scrollLeftPx = ref(0);
+const viewportWidthPx = ref(0);
+const columnWidthPx = ref(DEFAULT_DAY_WIDTH_PX);
 const fittedHourHeightPx = ref(DEFAULT_HOUR_HEIGHT_PX);
 const verticalZoom = ref(1);
 const boardHeightPx = ref((DEFAULT_HOUR_HEIGHT_PX * HOURS_PER_DAY) + DAY_HEADER_HEIGHT_PX);
 const currentTimeMs = ref(Date.now());
-let restoringScroll = false;
-let lastScrollLeft = 0;
+let initialized = false;
 let pinchStartDistance = 0;
 let pinchStartZoom = MIN_VERTICAL_ZOOM;
 let zoomRestoreToken = 0;
@@ -108,12 +106,6 @@ function initialAnchorDate() {
   const anchor = latestLog ? new Date(latestLog.start_time) : new Date();
   anchor.setDate(anchor.getDate() - 3);
   return startOfDay(anchor);
-}
-
-function initializeRange() {
-  const anchor = initialAnchorDate();
-  rangeStart.value = addDays(anchor, -INITIAL_PAST_DAYS);
-  rangeEnd.value = addDays(rangeStart.value, minimumRenderedDays() - 1);
 }
 
 function segmentOverlaps(a: CalendarSegment, b: CalendarSegment) {
@@ -186,7 +178,30 @@ function buildSegmentsForDay(dayStart: Date, logs: TimeLog[]) {
 
 const activeLogs = computed(() => props.app.reportLogs.filter((log) => !log.deleted_at));
 
-const days = ref<CalendarDay[]>([]);
+const totalDays = computed(() => Math.max(1, calendarDayDistance(timelineEnd.value, timelineStart.value) + 1));
+const visibleRange = computed<{ start: number; end: number }>((previous) => {
+  const next = visibleCalendarRange(scrollLeftPx.value, viewportWidthPx.value, columnWidthPx.value, totalDays.value);
+  // Pixel movement within the same slice must not rebuild all its columns.
+  return previous?.start === next.start && previous.end === next.end ? previous : next;
+});
+const days = computed(() => {
+  const start = addDays(timelineStart.value, visibleRange.value.start);
+  const end = addDays(timelineStart.value, visibleRange.value.end - 1);
+  const startMs = start.getTime();
+  const endMs = addDays(end, 1).getTime();
+  // Only scan nearby logs while constructing the visible columns. Empty years
+  // are represented by space, not CalendarDay objects or DOM elements.
+  const nowMs = Date.now();
+  const logs = activeLogs.value.filter((log) => (
+    Date.parse(log.start_time) < endMs && (log.end_time ? Date.parse(log.end_time) : nowMs) > startMs
+  ));
+  return buildDayRange(start, end, logs);
+});
+const calendarDaysStyle = computed<CSSProperties>(() => ({
+  width: `${totalDays.value * columnWidthPx.value}px`,
+  paddingLeft: `${visibleRange.value.start * columnWidthPx.value}px`,
+  paddingRight: `${(totalDays.value - visibleRange.value.end) * columnWidthPx.value}px`
+}));
 
 function createCalendarDay(dayStart: Date, logs: TimeLog[] = activeLogs.value) {
   const todayKey = formatDayKey(startOfDay(new Date()));
@@ -207,17 +222,19 @@ function buildDayRange(start: Date, end: Date, logs: TimeLog[] = activeLogs.valu
   return items;
 }
 
-function rebuildDays(logs: TimeLog[] = activeLogs.value) {
-  days.value = buildDayRange(rangeStart.value, rangeEnd.value, logs);
-}
-
 function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(Math.max(value, minimum), maximum);
 }
 
 function updateCalendarMetrics() {
   const panel = panelRef.value;
-  if (!panel || typeof window === 'undefined') return;
+  const viewport = viewportRef.value;
+  if (!panel || !viewport || typeof window === 'undefined') return;
+
+  const previousWidth = columnWidthPx.value;
+  const dateOffset = viewport.scrollLeft / previousWidth;
+  columnWidthPx.value = Number.parseFloat(getComputedStyle(viewport).getPropertyValue('--calendar-day-width')) || DEFAULT_DAY_WIDTH_PX;
+  viewportWidthPx.value = viewport.clientWidth;
 
   const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
   const isMobile = window.matchMedia('(max-width: 639px)').matches;
@@ -237,13 +254,14 @@ function updateCalendarMetrics() {
   fittedHourHeightPx.value = nextHourHeight;
   boardHeightPx.value = nextBoardHeight;
 
-  // Resizing must not leave a window narrower than the viewport plus buffers.
-  // Append only: existing dates keep their position while the window grows.
-  const missingDays = minimumRenderedDays() - days.value.length;
-  if (days.value.length && missingDays > 0) {
-    const nextEnd = addDays(rangeEnd.value, missingDays);
-    days.value.push(...buildDayRange(addDays(rangeEnd.value, 1), nextEnd));
-    rangeEnd.value = nextEnd;
+  // Preserve the date only when the responsive column width changes (rotation
+  // or desktop resize), never as a side effect of normal horizontal scrolling.
+  if (initialized && previousWidth !== columnWidthPx.value) {
+    void nextTick(() => {
+      if (viewportRef.value !== viewport) return;
+      viewport.scrollLeft = dateOffset * columnWidthPx.value;
+      handleHorizontalScroll();
+    });
   }
 }
 
@@ -274,25 +292,6 @@ function segmentTopPx(segment: CalendarSegment) {
 
 function isCompactSegment(segment: CalendarSegment) {
   return segmentHeightPx(segment) < COMPACT_SEGMENT_HEIGHT_PX;
-}
-
-function dayWidthPx() {
-  const firstDay = daysRef.value?.querySelector<HTMLElement>('.calendar-day');
-  return firstDay?.getBoundingClientRect().width ?? DEFAULT_DAY_WIDTH_PX;
-}
-
-function minimumRenderedDays() {
-  const visibleDays = Math.ceil((viewportRef.value?.clientWidth ?? 0) / dayWidthPx());
-  // Keep room to shift a whole chunk at either edge without the browser
-  // clamping scrollLeft and placing us right back at the loading threshold.
-  return Math.max(MIN_RENDERED_DAYS, visibleDays + (2 * (CHUNK_DAYS + EDGE_BUFFER_DAYS)));
-}
-
-function scrollToAnchorDay() {
-  if (!viewportRef.value) return;
-  const targetIndex = INITIAL_PAST_DAYS;
-  viewportRef.value.scrollLeft = targetIndex * dayWidthPx();
-  lastScrollLeft = viewportRef.value.scrollLeft;
 }
 
 async function setVerticalZoom(nextZoom: number, anchorClientY?: number) {
@@ -375,86 +374,45 @@ function handleViewportWheel(event: WheelEvent) {
   void setVerticalZoom(verticalZoom.value - (event.deltaY * 0.003), event.clientY);
 }
 
-async function adjustRange(direction: 'past' | 'future') {
-  const viewport = viewportRef.value;
-  if (!viewport || restoringScroll) return;
-
-  restoringScroll = true;
-
-  const width = dayWidthPx();
-  const shiftDays = direction === 'past' ? -CHUNK_DAYS : CHUNK_DAYS;
-  const nextStart = addDays(rangeStart.value, shiftDays);
-  const nextEnd = addDays(rangeEnd.value, shiftDays);
-  days.value = direction === 'past'
-    ? [...buildDayRange(nextStart, addDays(rangeStart.value, -1)), ...days.value.slice(0, -CHUNK_DAYS)]
-    : [...days.value.slice(CHUNK_DAYS), ...buildDayRange(addDays(rangeEnd.value, 1), nextEnd)];
-  rangeStart.value = nextStart;
-  rangeEnd.value = nextEnd;
-
-  await nextTick();
-
-  const updatedViewport = viewportRef.value;
-  if (updatedViewport) {
-    // Days have a fixed width and native scroll anchoring is disabled in CSS.
-    // Apply only the range shift, preserving any scrolling since the DOM update began.
-    updatedViewport.scrollLeft -= shiftDays * width;
-    lastScrollLeft = updatedViewport.scrollLeft;
-  }
-
-  restoringScroll = false;
-}
-
 function handleHorizontalScroll() {
   const viewport = viewportRef.value;
-  if (!viewport || restoringScroll) return;
-
-  const scrollLeft = clamp(viewport.scrollLeft, 0, Math.max(0, viewport.scrollWidth - viewport.clientWidth));
-  const delta = scrollLeft - lastScrollLeft;
-  lastScrollLeft = scrollLeft;
-  const threshold = dayWidthPx() * EDGE_BUFFER_DAYS;
-
-  // Ignore vertical scrolling and the scroll event caused by our own adjustment.
-  // Only extend the edge the user is actually moving toward.
-  if (delta < 0 && scrollLeft <= threshold) {
-    void adjustRange('past');
-  } else if (delta > 0 && viewport.scrollWidth - viewport.clientWidth - scrollLeft <= threshold) {
-    void adjustRange('future');
-  }
+  if (!viewport) return;
+  // Read-only: let iOS own the gesture/momentum. Rendering a different slice
+  // never changes the timeline's extent, date coordinates or scroll position.
+  scrollLeftPx.value = viewport.scrollLeft;
 }
 
 function captureCurrentTime() {
   currentTimeMs.value = Date.now();
 }
 
-onMounted(() => {
-  initializeRange();
-  rebuildDays();
+async function initializeCalendar() {
+  initialized = false;
   captureCurrentTime();
-  void nextTick(() => {
-    updateCalendarMetrics();
-    scrollToAnchorDay();
-  });
+  // Keep these bounds fixed until the calendar is reopened. Editing logs must
+  // not move the origin of a gesture already in progress.
+  const bounds = calendarTimelineBounds(props.app.reportLogs);
+  timelineStart.value = bounds.start;
+  timelineEnd.value = bounds.end;
+  updateCalendarMetrics();
+  await nextTick();
+  const viewport = viewportRef.value;
+  if (!viewport) return;
+  viewport.scrollLeft = calendarDayDistance(initialAnchorDate(), timelineStart.value) * columnWidthPx.value;
+  handleHorizontalScroll();
+  initialized = true;
+}
+
+onMounted(() => {
+  void initializeCalendar();
   window.addEventListener('resize', updateCalendarMetrics, { passive: true });
 });
 
 watch(() => props.app.calendarOpen, (open) => {
-  if (!open) return;
-
-  captureCurrentTime();
-  initializeRange();
-  rebuildDays();
-  void nextTick(() => {
-    updateCalendarMetrics();
-    scrollToAnchorDay();
-  });
-});
-
-watch(activeLogs, (logs) => {
-  rebuildDays(logs);
+  if (open) void initializeCalendar();
 });
 
 onBeforeUnmount(() => {
-  restoringScroll = false;
   endPinchZoom();
   window.removeEventListener('resize', updateCalendarMetrics);
 });
@@ -483,7 +441,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="calendar-board__viewport">
-          <div ref="daysRef" class="calendar-board__days">
+          <div class="calendar-board__days" :style="calendarDaysStyle">
             <div
               v-for="day in days"
               :key="day.key"
