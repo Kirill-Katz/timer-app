@@ -56,41 +56,42 @@ export async function applyTimeLogAggregateMutation(previous: TimeLog | null | u
 }
 
 export async function rebuildLogAggregates(userId: string): Promise<void> {
-  const logs = await db.time_logs.where('user_id').equals(userId).toArray();
-  const aggregates = new Map<string, LogAggregate>();
+  // Read logs and replace totals under the same lock as timer/log mutations.
+  await db.transaction('rw', [db.time_logs, db.log_aggregates], async () => {
+    const logs = await db.time_logs.where('user_id').equals(userId).toArray();
+    const aggregates = new Map<string, LogAggregate>();
 
-  for (const log of logs) {
-    const durationMs = completedTimeLogDurationMs(log);
-    if (!durationMs) continue;
+    for (const log of logs) {
+      const durationMs = completedTimeLogDurationMs(log);
+      if (!durationMs) continue;
 
-    const projectId = aggregateId(userId, 'project', log.project_id);
-    const projectAggregate = aggregates.get(projectId) ?? {
-      id: projectId,
-      user_id: userId,
-      entity_type: 'project',
-      entity_id: log.project_id,
-      total_ms: 0,
-      updated_at: nowIso()
-    };
-    projectAggregate.total_ms += durationMs;
-    aggregates.set(projectId, projectAggregate);
-
-    if (log.task_id) {
-      const taskId = aggregateId(userId, 'task', log.task_id);
-      const taskAggregate = aggregates.get(taskId) ?? {
-        id: taskId,
+      const projectId = aggregateId(userId, 'project', log.project_id);
+      const projectAggregate = aggregates.get(projectId) ?? {
+        id: projectId,
         user_id: userId,
-        entity_type: 'task',
-        entity_id: log.task_id,
+        entity_type: 'project',
+        entity_id: log.project_id,
         total_ms: 0,
         updated_at: nowIso()
       };
-      taskAggregate.total_ms += durationMs;
-      aggregates.set(taskId, taskAggregate);
-    }
-  }
+      projectAggregate.total_ms += durationMs;
+      aggregates.set(projectId, projectAggregate);
 
-  await db.transaction('rw', db.log_aggregates, async () => {
+      if (log.task_id) {
+        const taskId = aggregateId(userId, 'task', log.task_id);
+        const taskAggregate = aggregates.get(taskId) ?? {
+          id: taskId,
+          user_id: userId,
+          entity_type: 'task',
+          entity_id: log.task_id,
+          total_ms: 0,
+          updated_at: nowIso()
+        };
+        taskAggregate.total_ms += durationMs;
+        aggregates.set(taskId, taskAggregate);
+      }
+    }
+
     await db.log_aggregates.where('user_id').equals(userId).delete();
     if (aggregates.size) {
       await db.log_aggregates.bulkPut([...aggregates.values()]);

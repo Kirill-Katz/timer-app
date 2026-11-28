@@ -1,6 +1,6 @@
 import { db, getPendingOperationCount, hasCompletedBootstrap, markBootstrapComplete, newId } from './local-db';
 import { rebuildLogAggregates } from './log-aggregates';
-import Dexie from 'dexie';
+import Dexie, { type Table } from 'dexie';
 import { supabase } from './supabase';
 import type { EntityType, OperationQueueItem, Project, QueueOperation, Task, TimeLog } from '../types';
 
@@ -15,6 +15,8 @@ export interface SyncState {
 
 const listeners = new Set<SyncListener>();
 let syncing = false;
+let syncWork: Promise<void> = Promise.resolve();
+const backgroundSync = new Map<string, Promise<void>>();
 let intervalId: number | undefined;
 const bootstrappingUsers = new Set<string>();
 
@@ -125,48 +127,68 @@ export async function reloadFromRemote(userId: string): Promise<void> {
     throw new Error('Remote synchronization requires an internet connection.');
   }
 
-  await hydrateFromRemote(userId);
-  await markBootstrapComplete(userId);
+  await runSyncWork(userId, async () => {
+    // Stop on an upload failure: never replace local data after a failed flush.
+    await flushQueue(userId);
+    await hydrateFromRemote(userId);
+    await markBootstrapComplete(userId);
+  });
 }
 
-export async function syncQueue(userId: string): Promise<void> {
-  if (syncing || !navigator.onLine) {
-    await emit(userId);
-    return;
-  }
-
-  syncing = true;
-  await emit(userId);
-
-  let lastError: string | null = null;
-
-  try {
-    while (navigator.onLine) {
-      const front = await db.operation_queue
-        .where('[user_id+created_at]')
-        .between([userId, Dexie.minKey], [userId, Dexie.maxKey])
-        .first();
-
-      if (!front) {
-        break;
-      }
-
-      if (front.status !== 'saved_locally') {
-        break;
-      }
-
-      const { error } = await syncOperation(front);
-      if (error) {
-        lastError = error.message;
-        break;
-      }
-
-      await db.operation_queue.delete(front.id);
+// Serialize uploads and downloads. Otherwise a background upload can remove the
+// queue entry protecting a local edit while an older remote snapshot is loading.
+function runSyncWork(userId: string, work: () => Promise<void>): Promise<void> {
+  const execute = async () => {
+    syncing = true;
+    let lastError: string | null = null;
+    try {
       await emit(userId);
+      await work();
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      syncing = false;
+      await emit(userId, lastError);
     }
-  } finally {
-    syncing = false;
-    await emit(userId, lastError);
+  };
+  // Also coordinate browser tabs that share the same IndexedDB database.
+  const job = syncWork.then(async () => {
+    if (navigator.locks) await navigator.locks.request('time-tracker-sync', execute);
+    else await execute();
+  });
+  syncWork = job.catch(() => {});
+  return job;
+}
+
+export function syncQueue(userId: string): Promise<void> {
+  // Coalesce automatic retries; callers of manual refresh still receive errors.
+  const existing = backgroundSync.get(userId);
+  if (existing) return existing;
+  const job = runSyncWork(userId, async () => {
+    if (navigator.onLine) await flushQueue(userId);
+  }).catch(() => {
+    // runSyncWork has already published the error to the UI.
+  }).finally(() => { backgroundSync.delete(userId); });
+  backgroundSync.set(userId, job);
+  return job;
+}
+
+async function flushQueue(userId: string): Promise<void> {
+  while (true) {
+    if (!navigator.onLine) throw new Error('Synchronization requires an internet connection. Local changes are safe on this device.');
+    const front = await db.operation_queue
+      .where('[user_id+created_at]')
+      .between([userId, Dexie.minKey], [userId, Dexie.maxKey])
+      .first();
+    if (!front) return;
+    if (front.status !== 'saved_locally') {
+      throw new Error('A local change is not ready to upload. Synchronization was stopped to protect your data.');
+    }
+    const { error } = await syncOperation(front);
+    if (error) throw error;
+    await db.operation_queue.delete(front.id);
+    await emit(userId);
   }
 }
 
@@ -201,8 +223,8 @@ function withRemoteSyncFields(op: OperationQueueItem): Record<string, unknown> {
   return op.payload as Record<string, unknown>;
 }
 
-export async function hydrateFromRemote(userId: string): Promise<void> {
-  if (!navigator.onLine) return;
+async function hydrateFromRemote(userId: string): Promise<void> {
+  if (!navigator.onLine) throw new Error('Remote synchronization requires an internet connection.');
 
   const [projects, tasks, timeLogs] = await Promise.all([
     fetchAllRows<Project>('projects', userId),
@@ -210,23 +232,25 @@ export async function hydrateFromRemote(userId: string): Promise<void> {
     fetchAllRows<TimeLog>('time_logs', userId)
   ]);
 
-  await db.transaction('rw', db.projects, db.tasks, db.time_logs, async () => {
-    await db.projects.where('user_id').equals(userId).delete();
-    await db.tasks.where('user_id').equals(userId).delete();
-    await db.time_logs.where('user_id').equals(userId).delete();
-
-    if (projects.length) {
-      await db.projects.bulkPut(projects);
-    }
-    if (tasks.length) {
-      await db.tasks.bulkPut(tasks);
-    }
-    if (timeLogs.length) {
-      await db.time_logs.bulkPut(timeLogs);
-    }
+  await db.transaction('rw', [db.projects, db.tasks, db.time_logs, db.operation_queue, db.log_aggregates], async () => {
+    // Local writes also include operation_queue in their transaction, so edits
+    // cannot slip between this check and replacement. Keep entire dirty rows,
+    // including soft-deleted logs, rather than merging individual fields.
+    const pending = await db.operation_queue.where('user_id').equals(userId).toArray();
+    const dirtyIds = (type: EntityType) => new Set(pending.filter((op) => op.entity_type === type).map((op) => op.entity_id));
+    await replaceSyncedRows(db.projects, userId, projects, dirtyIds('project'));
+    await replaceSyncedRows(db.tasks, userId, tasks, dirtyIds('task'));
+    await replaceSyncedRows(db.time_logs, userId, timeLogs, dirtyIds('time_log'));
+    await rebuildLogAggregates(userId);
   });
+}
 
-  await rebuildLogAggregates(userId);
+async function replaceSyncedRows<T extends { id: string; user_id: string }>(
+  table: Table<T, string>, userId: string, remoteRows: T[], dirtyIds: Set<string>
+): Promise<void> {
+  await table.where('user_id').equals(userId).filter((row) => !dirtyIds.has(row.id)).delete();
+  const cleanRows = remoteRows.filter((row) => !dirtyIds.has(row.id));
+  if (cleanRows.length) await table.bulkPut(cleanRows);
 }
 
 async function fetchAllRows<T>(table: 'projects' | 'tasks' | 'time_logs', userId: string, pageSize = 1000): Promise<T[]> {
