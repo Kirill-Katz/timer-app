@@ -1,11 +1,12 @@
 {
   "name": "time-tracker",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "test": "node --test tests/*.test.cjs",
+    "test:browser": "playwright test",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "import:boosted": "node scripts/import-boosted.mjs"
@@ -23,6 +24,7 @@
     "vue-chartjs": "^5.3.3"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@vitejs/plugin-vue": "^5.2.1",
     "autoprefixer": "^10.4.20",
     "fake-indexeddb": "^6.2.8",

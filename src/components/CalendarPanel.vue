@@ -6,9 +6,9 @@ import type { TimeLog } from '../types';
 const DEFAULT_DAY_WIDTH_PX = 96;
 const HOURS_PER_DAY = 24;
 const CHUNK_DAYS = 7;
-const MAX_RENDERED_DAYS = 28;
+const MIN_RENDERED_DAYS = 28;
+const EDGE_BUFFER_DAYS = 2;
 const INITIAL_PAST_DAYS = 7;
-const INITIAL_FUTURE_DAYS = 14;
 const DEFAULT_HOUR_HEIGHT_PX = 46;
 const MIN_HOUR_HEIGHT_PX = 24;
 const MAX_VERTICAL_ZOOM = 5;
@@ -113,7 +113,7 @@ function initialAnchorDate() {
 function initializeRange() {
   const anchor = initialAnchorDate();
   rangeStart.value = addDays(anchor, -INITIAL_PAST_DAYS);
-  rangeEnd.value = addDays(anchor, INITIAL_FUTURE_DAYS);
+  rangeEnd.value = addDays(rangeStart.value, minimumRenderedDays() - 1);
 }
 
 function segmentOverlaps(a: CalendarSegment, b: CalendarSegment) {
@@ -236,6 +236,15 @@ function updateCalendarMetrics() {
 
   fittedHourHeightPx.value = nextHourHeight;
   boardHeightPx.value = nextBoardHeight;
+
+  // Resizing must not leave a window narrower than the viewport plus buffers.
+  // Append only: existing dates keep their position while the window grows.
+  const missingDays = minimumRenderedDays() - days.value.length;
+  if (days.value.length && missingDays > 0) {
+    const nextEnd = addDays(rangeEnd.value, missingDays);
+    days.value.push(...buildDayRange(addDays(rangeEnd.value, 1), nextEnd));
+    rangeEnd.value = nextEnd;
+  }
 }
 
 const calendarBoardStyle = computed<CSSProperties>(() => ({
@@ -270,6 +279,13 @@ function isCompactSegment(segment: CalendarSegment) {
 function dayWidthPx() {
   const firstDay = daysRef.value?.querySelector<HTMLElement>('.calendar-day');
   return firstDay?.getBoundingClientRect().width ?? DEFAULT_DAY_WIDTH_PX;
+}
+
+function minimumRenderedDays() {
+  const visibleDays = Math.ceil((viewportRef.value?.clientWidth ?? 0) / dayWidthPx());
+  // Keep room to shift a whole chunk at either edge without the browser
+  // clamping scrollLeft and placing us right back at the loading threshold.
+  return Math.max(MIN_RENDERED_DAYS, visibleDays + (2 * (CHUNK_DAYS + EDGE_BUFFER_DAYS)));
 }
 
 function scrollToAnchorDay() {
@@ -366,38 +382,14 @@ async function adjustRange(direction: 'past' | 'future') {
   restoringScroll = true;
 
   const width = dayWidthPx();
-  let offsetDays = 0;
-  let nextStart = rangeStart.value;
-  let nextEnd = rangeEnd.value;
-  let nextDays = days.value;
-
-  if (direction === 'past') {
-    nextStart = addDays(rangeStart.value, -CHUNK_DAYS);
-    offsetDays = CHUNK_DAYS;
-    nextDays = [
-      ...buildDayRange(nextStart, addDays(rangeStart.value, -1)),
-      ...days.value
-    ];
-    if (days.value.length + CHUNK_DAYS > MAX_RENDERED_DAYS) {
-      nextEnd = addDays(rangeEnd.value, -CHUNK_DAYS);
-      nextDays = nextDays.slice(0, nextDays.length - CHUNK_DAYS);
-    }
-  } else {
-    nextEnd = addDays(rangeEnd.value, CHUNK_DAYS);
-    nextDays = [
-      ...days.value,
-      ...buildDayRange(addDays(rangeEnd.value, 1), nextEnd)
-    ];
-    if (days.value.length + CHUNK_DAYS > MAX_RENDERED_DAYS) {
-      nextStart = addDays(rangeStart.value, CHUNK_DAYS);
-      offsetDays = -CHUNK_DAYS;
-      nextDays = nextDays.slice(CHUNK_DAYS);
-    }
-  }
-
+  const shiftDays = direction === 'past' ? -CHUNK_DAYS : CHUNK_DAYS;
+  const nextStart = addDays(rangeStart.value, shiftDays);
+  const nextEnd = addDays(rangeEnd.value, shiftDays);
+  days.value = direction === 'past'
+    ? [...buildDayRange(nextStart, addDays(rangeStart.value, -1)), ...days.value.slice(0, -CHUNK_DAYS)]
+    : [...days.value.slice(CHUNK_DAYS), ...buildDayRange(addDays(rangeEnd.value, 1), nextEnd)];
   rangeStart.value = nextStart;
   rangeEnd.value = nextEnd;
-  days.value = nextDays;
 
   await nextTick();
 
@@ -405,7 +397,7 @@ async function adjustRange(direction: 'past' | 'future') {
   if (updatedViewport) {
     // Days have a fixed width and native scroll anchoring is disabled in CSS.
     // Apply only the range shift, preserving any scrolling since the DOM update began.
-    updatedViewport.scrollLeft += offsetDays * width;
+    updatedViewport.scrollLeft -= shiftDays * width;
     lastScrollLeft = updatedViewport.scrollLeft;
   }
 
@@ -419,7 +411,7 @@ function handleHorizontalScroll() {
   const scrollLeft = clamp(viewport.scrollLeft, 0, Math.max(0, viewport.scrollWidth - viewport.clientWidth));
   const delta = scrollLeft - lastScrollLeft;
   lastScrollLeft = scrollLeft;
-  const threshold = dayWidthPx() * 2;
+  const threshold = dayWidthPx() * EDGE_BUFFER_DAYS;
 
   // Ignore vertical scrolling and the scroll event caused by our own adjustment.
   // Only extend the edge the user is actually moving toward.

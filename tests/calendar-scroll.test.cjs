@@ -24,8 +24,6 @@ function calendar(width = 96, clientWidth = 600) {
   const component = new Function('require', 'defineProps', 'exports', outputText)(
     () => vue, () => ({ app: { reportLogs: [] } }), {}
   );
-  component.initializeRange();
-  component.rebuildDays();
   let left = 0;
   const viewport = {
     clientWidth,
@@ -36,6 +34,8 @@ function calendar(width = 96, clientWidth = 600) {
   };
   component.viewportRef.value = viewport;
   component.daysRef.value = { querySelector: () => ({ getBoundingClientRect: () => ({ width }) }) };
+  component.initializeRange();
+  component.rebuildDays();
   component.scrollToAnchorDay();
   return {
     ...component, viewport,

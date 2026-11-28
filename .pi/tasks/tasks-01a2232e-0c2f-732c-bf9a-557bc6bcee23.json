@@ -1,38 +1,16 @@
 {
-  "nextId": 5,
+  "nextId": 6,
   "tasks": [
     {
-      "id": "2",
-      "subject": "Make manual synchronization preserve local changes",
-      "description": "Serialize synchronization, upload queued operations first, and protect edits made during remote refresh with regression tests.",
+      "id": "5",
+      "subject": "Reproduce and fix runaway calendar scrolling in a real browser",
+      "description": "Use browser automation with the actual calendar component to reproduce horizontal runaway scrolling, simplify the underlying behavior, and retain a browser regression test.",
       "status": "completed",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
-      "createdAt": 1795887032512,
-      "updatedAt": 1795887746806
-    },
-    {
-      "id": "3",
-      "subject": "Display app version and add iPhone-friendly CSV backup",
-      "description": "Expose version/build identity in Settings and export a consistent snapshot of all current-user local app data to CSV files with iOS-compatible save/share UX.",
-      "status": "completed",
-      "metadata": {},
-      "blocks": [],
-      "blockedBy": [],
-      "createdAt": 1795887035791,
-      "updatedAt": 1795887746807
-    },
-    {
-      "id": "4",
-      "subject": "Verify synchronization, backup, and production build",
-      "description": "Add relevant automated coverage, run all tests/type checks/build, and document limitations of device backup and iOS validation.",
-      "status": "completed",
-      "metadata": {},
-      "blocks": [],
-      "blockedBy": [],
-      "createdAt": 1795887039227,
-      "updatedAt": 1795887746807
+      "createdAt": 1795888092011,
+      "updatedAt": 1795888613792
     }
   ]
 }
