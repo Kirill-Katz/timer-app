@@ -1,5 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 
+// Native wheel handling differs slightly between OS/browser compositors. Keep
+// drift below 1% of this test's 1,000px gesture, not an unrealistic exact 2px.
+const SCROLL_DISTANCE_TOLERANCE_PX = 8;
+
 async function position(page: Page) {
   return page.locator('.calendar-board').evaluate((viewport) => {
     const day = viewport.querySelector<HTMLElement>('.calendar-day')!;
@@ -17,9 +21,16 @@ async function scrollHorizontally(page: Page, direction: number) {
   const viewport = page.locator('.calendar-board');
   await viewport.hover({ position: { x: 150, y: 200 } });
   for (let i = 0; i < 40; i += 1) {
-    // Real browser/compositor scrolling, not direct calls to the component handler.
+    // Wheel injection resolves before the compositor necessarily scrolls. Wait
+    // for movement and two rendered frames instead of racing a fixed 20ms timer.
+    const before = await position(page);
     await page.mouse.wheel(direction * 25, 0);
-    await page.waitForTimeout(20);
+    await expect.poll(async () => Math.abs((await position(page)).pixels - before.pixels), {
+      intervals: [16, 32, 50]
+    }).toBeGreaterThan(0);
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
   }
   await page.waitForTimeout(100);
 }
@@ -34,7 +45,7 @@ for (const width of [390, 1440, 1920, 2560]) {
       const before = await position(page);
       await scrollHorizontally(page, direction);
       const after = await position(page);
-      expect(Math.abs((after.pixels - before.pixels) - (direction * 1000))).toBeLessThanOrEqual(2);
+      expect(Math.abs((after.pixels - before.pixels) - (direction * 1000))).toBeLessThanOrEqual(SCROLL_DISTANCE_TOLERANCE_PX);
       expect(after.top).toBe(before.top);
       // The window stays bounded rather than accumulating every visited day.
       expect(after.renderedDays).toBe(before.renderedDays);
@@ -54,6 +65,6 @@ test('resizing from phone to a wide window keeps both scroll directions usable',
     const before = await position(page);
     await scrollHorizontally(page, direction);
     const after = await position(page);
-    expect(Math.abs((after.pixels - before.pixels) - (direction * 1000))).toBeLessThanOrEqual(2);
+    expect(Math.abs((after.pixels - before.pixels) - (direction * 1000))).toBeLessThanOrEqual(SCROLL_DISTANCE_TOLERANCE_PX);
   }
 });

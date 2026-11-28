@@ -1,16 +1,16 @@
 {
-  "nextId": 6,
+  "nextId": 7,
   "tasks": [
     {
-      "id": "5",
-      "subject": "Reproduce and fix runaway calendar scrolling in a real browser",
-      "description": "Use browser automation with the actual calendar component to reproduce horizontal runaway scrolling, simplify the underlying behavior, and retain a browser regression test.",
+      "id": "6",
+      "subject": "Diagnose and fix GitHub deployment failure",
+      "description": "Inspect failed GitHub run, retrieve browser test error evidence, reproduce the problem where possible, fix it without disabling regression coverage, and verify checks.",
       "status": "completed",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
-      "createdAt": 1795888092011,
-      "updatedAt": 1795888613792
+      "createdAt": 1795888901344,
+      "updatedAt": 1795889593259
     }
   ]
 }
