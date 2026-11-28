@@ -7,10 +7,9 @@ struct WidgetStoredSession: Codable {
     let publishableKey: String
     let savedAt: Date
 
-    var isExpired: Bool {
-        let refreshMargin = min(60, max(0, session.expiresIn / 10))
-        let usableLifetime = max(0, session.expiresIn - refreshMargin)
-        return Date() >= savedAt.addingTimeInterval(TimeInterval(usableLifetime))
+    func isExpiring(within interval: TimeInterval) -> Bool {
+        let expiration = savedAt.addingTimeInterval(TimeInterval(max(0, session.expiresIn)))
+        return Date().addingTimeInterval(max(0, interval)) >= expiration
     }
 }
 
@@ -100,6 +99,7 @@ enum WidgetSessionStore {
 
 actor WidgetAuthManager {
     static let shared = WidgetAuthManager()
+    private let proactiveRefreshWindow: TimeInterval = 10 * 60
 
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -114,9 +114,18 @@ actor WidgetAuthManager {
             $0 != current.session.accessToken
         } ?? false
 
-        if tokenWasReplaced || (!current.isExpired && rejectedAccessToken == nil) {
+        if tokenWasReplaced {
             return current
         }
+
+        if rejectedAccessToken != nil {
+            return try await refresh(current)
+        }
+
+        if !current.isExpiring(within: proactiveRefreshWindow) {
+            return current
+        }
+
         return try await refresh(current)
     }
 

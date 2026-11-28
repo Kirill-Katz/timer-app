@@ -36,6 +36,17 @@ enum FocusDataError: LocalizedError {
         return false
     }
 
+    var isRetryable: Bool {
+        switch self {
+        case .sessionUnavailable, .invalidResponse:
+            true
+        case .requestFailed(let status):
+            status == 408 || status == 429 || status >= 500
+        default:
+            false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .signedOut:

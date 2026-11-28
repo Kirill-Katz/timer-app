@@ -62,7 +62,7 @@ const verticalZoom = ref(1);
 const boardHeightPx = ref((DEFAULT_HOUR_HEIGHT_PX * HOURS_PER_DAY) + DAY_HEADER_HEIGHT_PX);
 const currentTimeMs = ref(Date.now());
 let restoringScroll = false;
-let edgeLoadLock: 'past' | 'future' | null = null;
+let lastScrollLeft = 0;
 let pinchStartDistance = 0;
 let pinchStartZoom = MIN_VERTICAL_ZOOM;
 let zoomRestoreToken = 0;
@@ -76,12 +76,6 @@ const currentTimeTopPx = computed(() => {
   return ((now.getTime() - start) / 3_600_000) * hourHeightPx.value;
 });
 
-type ScrollAnchor = {
-  dayKey: string;
-  offset: number;
-  dayOffsetLeft: number;
-};
-
 function startOfDay(value: Date) {
   return new Date(value.getFullYear(), value.getMonth(), value.getDate());
 }
@@ -90,10 +84,6 @@ function addDays(value: Date, count: number) {
   const next = new Date(value);
   next.setDate(next.getDate() + count);
   return next;
-}
-
-function differenceInDays(left: Date, right: Date) {
-  return Math.round((left.getTime() - right.getTime()) / 86_400_000);
 }
 
 function formatDayKey(value: Date) {
@@ -282,42 +272,11 @@ function dayWidthPx() {
   return firstDay?.getBoundingClientRect().width ?? DEFAULT_DAY_WIDTH_PX;
 }
 
-function edgeThresholdPx() {
-  return dayWidthPx() * 2;
-}
-
-function captureScrollAnchor(viewport: HTMLElement): ScrollAnchor | null {
-  const width = dayWidthPx();
-  if (!days.value.length || width <= 0) return null;
-
-  const index = Math.max(0, Math.min(days.value.length - 1, Math.floor(viewport.scrollLeft / width)));
-  const day = days.value[index];
-  const dayElement = daysRef.value?.querySelector<HTMLElement>(`[data-day-key="${day?.key ?? ''}"]`);
-  if (!day) return null;
-
-  return {
-    dayKey: day.key,
-    offset: viewport.scrollLeft - (index * width),
-    dayOffsetLeft: dayElement?.offsetLeft ?? (index * width)
-  };
-}
-
-function restoreScrollAnchor(anchor: ScrollAnchor) {
-  const viewport = viewportRef.value;
-  const day = daysRef.value?.querySelector<HTMLElement>(`[data-day-key="${anchor.dayKey}"]`);
-  if (!viewport || !day) return false;
-
-  const maxScrollLeft = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
-  const nextScrollLeft = viewport.scrollLeft + (day.offsetLeft - anchor.dayOffsetLeft);
-  viewport.scrollLeft = Math.min(Math.max(0, nextScrollLeft), maxScrollLeft);
-  return true;
-}
-
 function scrollToAnchorDay() {
   if (!viewportRef.value) return;
   const targetIndex = INITIAL_PAST_DAYS;
   viewportRef.value.scrollLeft = targetIndex * dayWidthPx();
-  edgeLoadLock = null;
+  lastScrollLeft = viewportRef.value.scrollLeft;
 }
 
 async function setVerticalZoom(nextZoom: number, anchorClientY?: number) {
@@ -406,15 +365,15 @@ async function adjustRange(direction: 'past' | 'future') {
 
   restoringScroll = true;
 
-  const previousStart = rangeStart.value;
-  const anchor = captureScrollAnchor(viewport);
-  const previousScrollLeft = viewport.scrollLeft;
+  const width = dayWidthPx();
+  let offsetDays = 0;
   let nextStart = rangeStart.value;
   let nextEnd = rangeEnd.value;
   let nextDays = days.value;
 
   if (direction === 'past') {
     nextStart = addDays(rangeStart.value, -CHUNK_DAYS);
+    offsetDays = CHUNK_DAYS;
     nextDays = [
       ...buildDayRange(nextStart, addDays(rangeStart.value, -1)),
       ...days.value
@@ -431,12 +390,10 @@ async function adjustRange(direction: 'past' | 'future') {
     ];
     if (days.value.length + CHUNK_DAYS > MAX_RENDERED_DAYS) {
       nextStart = addDays(rangeStart.value, CHUNK_DAYS);
+      offsetDays = -CHUNK_DAYS;
       nextDays = nextDays.slice(CHUNK_DAYS);
     }
   }
-
-  const offsetDays = differenceInDays(previousStart, nextStart);
-  const nextScrollLeft = previousScrollLeft + (offsetDays * dayWidthPx());
 
   rangeStart.value = nextStart;
   rangeEnd.value = nextEnd;
@@ -446,14 +403,12 @@ async function adjustRange(direction: 'past' | 'future') {
 
   const updatedViewport = viewportRef.value;
   if (updatedViewport) {
-    const maxScrollLeft = Math.max(0, updatedViewport.scrollWidth - updatedViewport.clientWidth);
-    const restored = anchor ? restoreScrollAnchor(anchor) : false;
-    if (!restored) {
-      updatedViewport.scrollLeft = Math.min(Math.max(0, nextScrollLeft), maxScrollLeft);
-    }
+    // Days have a fixed width and native scroll anchoring is disabled in CSS.
+    // Apply only the range shift, preserving any scrolling since the DOM update began.
+    updatedViewport.scrollLeft += offsetDays * width;
+    lastScrollLeft = updatedViewport.scrollLeft;
   }
 
-  edgeLoadLock = direction;
   restoringScroll = false;
 }
 
@@ -461,21 +416,16 @@ function handleHorizontalScroll() {
   const viewport = viewportRef.value;
   if (!viewport || restoringScroll) return;
 
-  const remainingRight = viewport.scrollWidth - viewport.clientWidth - viewport.scrollLeft;
-  const threshold = edgeThresholdPx();
+  const scrollLeft = clamp(viewport.scrollLeft, 0, Math.max(0, viewport.scrollWidth - viewport.clientWidth));
+  const delta = scrollLeft - lastScrollLeft;
+  lastScrollLeft = scrollLeft;
+  const threshold = dayWidthPx() * 2;
 
-  if (edgeLoadLock === 'past' && viewport.scrollLeft > threshold) {
-    edgeLoadLock = null;
-  } else if (edgeLoadLock === 'future' && remainingRight > threshold) {
-    edgeLoadLock = null;
-  }
-
-  if (viewport.scrollLeft <= threshold && edgeLoadLock !== 'past') {
+  // Ignore vertical scrolling and the scroll event caused by our own adjustment.
+  // Only extend the edge the user is actually moving toward.
+  if (delta < 0 && scrollLeft <= threshold) {
     void adjustRange('past');
-    return;
-  }
-
-  if (remainingRight <= threshold && edgeLoadLock !== 'future') {
+  } else if (delta > 0 && viewport.scrollWidth - viewport.clientWidth - scrollLeft <= threshold) {
     void adjustRange('future');
   }
 }

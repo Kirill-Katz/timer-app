@@ -14,10 +14,46 @@ struct FocusDataService {
         do {
             return try await fetchSummary(using: context)
         } catch let error as FocusDataError where error.isUnauthorized {
-            context = try await WidgetAuthManager.shared.context(
-                rejectedAccessToken: context.session.accessToken
-            )
-            return try await fetchSummary(using: context)
+            return try await refreshTokenAndRetry(rejectedContext: context)
+        } catch let error where Self.isRetryable(error) {
+            // Widget networking is occasionally interrupted by the system. Give one
+            // short retry a chance before falling back to the cached summary.
+            try await Task.sleep(nanoseconds: 400_000_000)
+            context = try await WidgetAuthManager.shared.context()
+
+            do {
+                return try await fetchSummary(using: context)
+            } catch let error as FocusDataError where error.isUnauthorized {
+                return try await refreshTokenAndRetry(rejectedContext: context)
+            }
+        }
+    }
+
+    private func refreshTokenAndRetry(
+        rejectedContext: WidgetStoredSession
+    ) async throws -> FocusSummary {
+        let refreshed = try await WidgetAuthManager.shared.context(
+            rejectedAccessToken: rejectedContext.session.accessToken
+        )
+        return try await fetchSummary(using: refreshed)
+    }
+
+    private static func isRetryable(_ error: Error) -> Bool {
+        if let focusError = error as? FocusDataError {
+            return focusError.isRetryable
+        }
+
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .notConnectedToInternet:
+            return true
+        default:
+            return false
         }
     }
 
